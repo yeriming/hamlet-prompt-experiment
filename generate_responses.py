@@ -16,6 +16,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 import xml.etree.ElementTree as ET
 
 from anthropic import Anthropic
+from dotenv import load_dotenv
 
 XML_NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 XML_NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -31,11 +32,11 @@ OUTPUT_COLUMNS = [
     "timestamp",
 ]
 
-
 @dataclass
 class PromptCondition:
     condition: str
-    prompt: str
+    prompt_ko: str
+    prompt_en: str
 
 
 @dataclass
@@ -134,9 +135,14 @@ def load_experiment_from_xlsx(xlsx_path: Path) -> Tuple[Dict[str, PromptConditio
     conditions: Dict[str, PromptCondition] = {}
     for row in prompt_rows:
         condition = row.get(1, "").strip().upper()
-        prompt = row.get(5, "").strip()
-        if condition in {"C2", "C3", "C4"} and prompt:
-            conditions[condition] = PromptCondition(condition=condition, prompt=prompt)
+        prompt_ko = row.get(5, "").strip()
+        prompt_en = row.get(6, "").strip()
+        if condition in {"C2", "C3", "C4"} and prompt_ko:
+            conditions[condition] = PromptCondition(
+                condition=condition,
+                prompt_ko=prompt_ko,
+                prompt_en=prompt_en,
+            )
 
     missing = {"C2", "C3", "C4"} - set(conditions.keys())
     if missing:
@@ -183,6 +189,24 @@ def ask_claude(client: Anthropic, model: str, system_prompt: str, stimulus_text:
     return response_text, token_count
 
 
+def resolve_system_prompt(prompt_ko: str, prompt_en: str, prompt_source: str, output_language: str) -> str:
+    if prompt_source == "english":
+        base = prompt_en or prompt_ko
+    else:
+        base = prompt_ko
+
+    if output_language == "ko":
+        return (
+            f"{base}\n\n"
+            "Output language rule: Write the final response entirely in Korean. "
+            "Keep proper nouns (e.g., Horatio, Claudius, Ophelia) in their original form."
+        )
+    if output_language == "en":
+        return base
+
+    return f"{base}\n\nOutput language rule: Write the final response entirely in {output_language}."
+
+
 def run_experiment(
     xlsx_path: Path,
     output_csv: Path,
@@ -190,8 +214,11 @@ def run_experiment(
     condition_filter: Optional[Iterable[str]],
     stimulus_filter: Optional[Iterable[str]],
     language: str,
+    prompt_source: str,
+    output_language: str,
     max_tokens: int,
 ) -> None:
+    load_dotenv()
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         raise RuntimeError("환경 변수 ANTHROPIC_API_KEY 가 필요합니다.")
@@ -213,7 +240,12 @@ def run_experiment(
     rows: List[Dict[str, str]] = []
 
     for cond in selected_conditions:
-        system_prompt = conditions[cond].prompt
+        system_prompt = resolve_system_prompt(
+            prompt_ko=conditions[cond].prompt_ko,
+            prompt_en=conditions[cond].prompt_en,
+            prompt_source=prompt_source,
+            output_language=output_language,
+        )
         for stim in filtered_stimuli:
             stimulus_text = stim.text_en if language.lower() == "en" else stim.default_text
             response_text, token_count = ask_claude(
@@ -250,7 +282,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Hamlet prompt experiment runner (Claude API).")
     parser.add_argument(
         "--xlsx",
-        default="/Users/yeriming/Downloads/햄릿_실험_관리.xlsx",
+        default="data/hamlet_experiment.xlsx",
         help="실험 설계 엑셀 경로",
     )
     parser.add_argument(
@@ -276,8 +308,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--language",
         choices=["ko", "en"],
-        default="ko",
+        default="en",
         help="자극 입력 언어",
+    )
+    parser.add_argument(
+        "--prompt-source",
+        choices=["english", "excel"],
+        default="english",
+        help="조건 프롬프트 소스 (english: 엑셀 영문 컬럼, excel: 엑셀 원문)",
+    )
+    parser.add_argument(
+        "--output-language",
+        default="ko",
+        help="모델 최종 응답 언어 (기본: ko)",
     )
     parser.add_argument(
         "--max-tokens",
@@ -298,6 +341,8 @@ def main() -> int:
             condition_filter=args.conditions,
             stimulus_filter=args.stimuli,
             language=args.language,
+            prompt_source=args.prompt_source,
+            output_language=args.output_language,
             max_tokens=args.max_tokens,
         )
         return 0
